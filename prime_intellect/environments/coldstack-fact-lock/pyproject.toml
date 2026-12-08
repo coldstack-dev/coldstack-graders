@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "coldstack-fact-lock"
+version = "0.1.0"
+description = "Deterministic Prime Intellect Verifiers v1 environment checking verbatim numbers, dates, Unicode-bounded promo codes, RFC-3986 URLs, handles, and zero invented figures."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "ColdStack Contributors" },
+]
+keywords = ["coldstack", "deterministic", "rlvr", "verifiers", "fact_lock"]
+dependencies = [
+    "verifiers>=0.5.0",
+    "coldstack-graders>=0.1.0",
+]
+
+[project.urls]
+Homepage = "https://coldstack.dev"
+Organization = "https://github.com/coldstack-dev"
+Repository = "https://github.com/coldstack-dev/coldstack-graders"
+
+[tool.hatch.build.targets.wheel]
+packages = ["coldstack_fact_lock"]
