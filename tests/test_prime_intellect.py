@@ -8,12 +8,12 @@ import importlib.util
 import inspect
 import json
 import sys
+import tomllib
 import types
 from pathlib import Path
 from typing import Any
 
 import pytest
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES_DIR = ROOT / "starter_suites"

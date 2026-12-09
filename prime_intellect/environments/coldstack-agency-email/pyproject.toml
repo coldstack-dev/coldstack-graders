@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Deterministic 8-gate + langleak Prime Intellect Verifiers v1 environment for structured agency email and newsletter drafts with default 8-gram copy checking."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.11,<3.15"
 authors = [
     { name = "ColdStack Contributors" },
 ]

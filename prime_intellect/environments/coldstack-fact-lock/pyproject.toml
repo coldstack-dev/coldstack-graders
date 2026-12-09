@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Deterministic Prime Intellect Verifiers v1 environment checking verbatim numbers, dates, Unicode-bounded promo codes, RFC-3986 URLs, handles, and zero invented figures."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.11,<3.15"
 authors = [
     { name = "ColdStack Contributors" },
 ]
