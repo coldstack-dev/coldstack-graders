@@ -26,7 +26,7 @@ from .langleak import evaluate_langleak
 
 HF_BASE = "https://huggingface.co"
 SAMPLING = {"temperature": 0.75, "top_p": 0.95, "cache_prompt": False}
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 THINK_RE = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL)
 AI_DISCLAIMER_RE = re.compile(r"(?i)\bas an ai\b|\bas a (?:large )?language model\b")
 
@@ -180,7 +180,7 @@ def resolve_revision(repo: str, *, base: str | None = None) -> str:
     base = base or HF_BASE
     with _opener(base).open(f"{base}/api/models/{repo}", timeout=60) as r:
         sha = json.loads(r.read().decode("utf-8")).get("sha")
-    if not isinstance(sha, str) or not SHA_RE.match(sha):
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise ValueError(f"could not pin {repo}: API returned no valid 40-character commit SHA")
     return sha
 
@@ -190,7 +190,7 @@ def download_hf(
 ) -> Path:
     """Download one .gguf at a pinned commit and verify it against the repo's SHA256SUMS. Fails closed."""
     base = base or HF_BASE
-    if not SHA_RE.match(revision):
+    if not SHA_RE.fullmatch(revision):
         raise ValueError("--revision must be a full 40-character commit SHA")
     opener = _opener(base)
     root = f"{base}/{repo}/resolve/{revision}"

@@ -311,3 +311,15 @@ def test_startup_interrupt_stops_server(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         st._start_llama_server("llama-server", Path("m.gguf"), None)
     assert started and started[0].poll() is not None
+
+
+def test_sha_rejects_trailing_newline(tmp_path):
+    bad_sha = "a" * 40 + "\n"
+    server = _Server({"/api/models/org/model": (200, {}, json.dumps({"sha": bad_sha}).encode())})
+    try:
+        with pytest.raises(ValueError, match="40-character"):
+            st.resolve_revision("org/model", base=server.base)
+        with pytest.raises(ValueError, match="40-character"):
+            st.download_hf("org/model", bad_sha, tmp_path, base=server.base)
+    finally:
+        server.close()
