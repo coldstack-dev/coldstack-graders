@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -178,6 +180,134 @@ def test_hf_download_rejects_unpinned_revision_and_untrusted_redirect(tmp_path):
     assert not st._host_allowed("http://cdn-lfs.huggingface.co/x", st.HF_BASE)
 
 
-def test_cli_requires_revision_with_hf_repo():
+def test_cli_requires_endpoint_or_hf_repo():
     with pytest.raises(SystemExit):
-        st.main(["--hf-repo", "org/model"])
+        st.main([])
+
+
+def test_unclosed_inline_think_counts_as_reasoning_not_visible():
+    r = st.score_response("hi", _resp("<think>" + "hmm " * 400, finish="length"), min_words=3, max_thinking_words=300)
+    assert r["metrics"]["visible_words"] == 0 and r["metrics"]["reasoning_words"] == 400
+    failed = {g for g, ok in r["gates"].items() if not ok}
+    assert {"non_empty_visible", "max_thinking_words", "zero_think_leak"} <= failed
+
+
+def test_closed_inline_think_is_stripped_but_still_a_leak():
+    r = st.score_response("hi", _resp("<think>plan the answer</think>" + GOOD), min_words=3, max_thinking_words=300)
+    assert r["metrics"]["visible_words"] == len(GOOD.split())
+    assert r["metrics"]["reasoning_words"] == 3
+    assert r["gates"]["zero_think_leak"] is False
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "As an AI, I can help you water basil every few days in bright light.",
+        "I hope this email finds you well. Our bakery has fresh bread on Saturday.",
+        "Sure! Here is a quick plan for keeping basil alive on the sill.",
+    ],
+)
+def test_direct_writing_tells_fail_zero_ai_slop(content):
+    r = st.score_response("hi", _resp(content), min_words=3, max_thinking_words=300)
+    assert r["gates"]["zero_ai_slop"] is False
+
+
+def test_fenced_html_reply_is_not_counted_as_preamble():
+    r = st.score_response("hi", _resp("```html\n<section><h1>Plants</h1></section>\n```"), min_words=1, max_thinking_words=300)
+    assert r["gates"]["zero_ai_slop"] is True
+
+
+@pytest.mark.parametrize("line", ["null", "[]", "5", '"text"', "{}", '{"prompt": null}', '{"prompt": "  "}', '{"prompt": 3}'])
+def test_bad_jsonl_rows_exit_2(tmp_path, capsys, line):
+    p = tmp_path / "prompts.jsonl"
+    p.write_text(line + "\n", encoding="utf-8")
+    assert st.main(["--endpoint", "http://127.0.0.1:9/v1/chat/completions", "--prompts-jsonl", str(p)]) == 2
+    assert "non-empty string" in capsys.readouterr().err
+
+
+def test_conflicting_sha256sums_entries_fail_closed(tmp_path):
+    rev = "b" * 40
+    server = _Server({f"/org/model/resolve/{rev}/SHA256SUMS": (200, {}, f"{'1' * 64}  m.gguf\n{'2' * 64}  m.gguf\n".encode())})
+    try:
+        with pytest.raises(ValueError, match="conflicting"):
+            st.download_hf("org/model", rev, tmp_path, base=server.base)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(("body", "ok"), [({"sha": "c" * 40}, True), ({"sha": "main"}, False), ({}, False)])
+def test_resolve_revision_pins_sha_or_fails_closed(body, ok):
+    server = _Server({"/api/models/org/model": (200, {}, json.dumps(body).encode())})
+    try:
+        if ok:
+            assert st.resolve_revision("org/model", base=server.base) == "c" * 40
+        else:
+            with pytest.raises(ValueError, match="could not pin"):
+                st.resolve_revision("org/model", base=server.base)
+    finally:
+        server.close()
+
+
+def test_llama_server_cmd_full_model_and_lora():
+    assert st.llama_server_cmd("ls", Path("m.gguf"), None, 8)[:3] == ["ls", "-m", "m.gguf"]
+    assert st.llama_server_cmd("ls", Path("a.adapter.gguf"), Path("base.gguf"), 8)[:5] == [
+        "ls", "-m", "base.gguf", "--lora", "a.adapter.gguf",
+    ]
+
+
+def test_adapter_download_without_base_model_exits_2(tmp_path, monkeypatch, capsys):
+    data = b"lora weights"
+    rev = "d" * 40
+    root = f"/org/model/resolve/{rev}"
+    server = _Server(
+        {
+            "/api/models/org/model": (200, {}, json.dumps({"sha": rev}).encode()),
+            f"{root}/SHA256SUMS": (200, {}, f"{hashlib.sha256(data).hexdigest()}  m.adapter.gguf\n".encode()),
+            f"{root}/m.adapter.gguf": (200, {}, data),
+        }
+    )
+    monkeypatch.setattr(st, "HF_BASE", server.base)
+    try:
+        code = st.main(["--hf-repo", "org/model", "--download-dir", str(tmp_path)])
+    finally:
+        server.close()
+    assert code == 2
+    assert "--base-model" in capsys.readouterr().err
+    assert (tmp_path / "m.adapter.gguf").read_bytes() == data
+
+
+def _stubborn_binary(tmp_path: Path) -> Path:
+    script = tmp_path / "fake-llama-server"
+    script.write_text(
+        f"#!{sys.executable}\nimport signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('ready', flush=True)\ntime.sleep(60)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_stop_server_kills_when_terminate_stalls(tmp_path):
+    proc = subprocess.Popen([str(_stubborn_binary(tmp_path))], stdout=subprocess.PIPE)
+    proc.stdout.readline()
+    st.stop_server(proc, grace=0.2)
+    assert proc.poll() is not None
+    proc.stdout.close()
+
+
+def test_startup_interrupt_stops_server(tmp_path, monkeypatch):
+    started: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kw):
+        started.append(real_popen([str(_stubborn_binary(tmp_path))]))
+        return started[-1]
+
+    def interrupt(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(st.subprocess, "Popen", popen)
+    monkeypatch.setattr(st.urllib.request, "urlopen", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        st._start_llama_server("llama-server", Path("m.gguf"), None)
+    assert started and started[0].poll() is not None

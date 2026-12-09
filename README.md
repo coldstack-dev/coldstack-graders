@@ -68,11 +68,13 @@ Against a running `llama-server` (or any OpenAI-compatible endpoint):
 coldstack-stranger-test --endpoint http://127.0.0.1:8080/v1/chat/completions --task email --out report.json
 ```
 
-Or download a Hugging Face GGUF at a pinned commit, verify it against the repo's `SHA256SUMS`, start `llama-server`, and test it in one command:
+Or download a Hugging Face GGUF, verify it against the repo's `SHA256SUMS`, start `llama-server`, and test it in one command:
 
 ```bash
-coldstack-stranger-test --hf-repo Coldstack/email-newsletter-v1-9b --revision <40-character commit SHA> --download-dir models --task email
+coldstack-stranger-test --hf-repo Coldstack/email-newsletter-v1-9b --download-dir models --task email
 ```
+
+Without `--revision`, the command pins the repo's current commit SHA and prints it. Pass `--revision <40-character commit SHA>` to reproduce an exact run. If the repo ships a LoRA adapter (`*.adapter.gguf`, or pass `--lora`), add `--base-model <base model GGUF>` and the adapter loads with `llama-server --lora`.
 
 The download fails closed on a missing or mismatched SHA-256 and only follows redirects to `huggingface.co` and `hf.co` hosts over HTTPS.
 
@@ -88,7 +90,7 @@ Every response must pass all gates:
 | `clean_stop` | `finish_reason` is not `stop` (catches cut-off replies) |
 | `zero_em_dash` | The reply contains an em dash (U+2014) |
 | `zero_langleak` | Stray non-Latin script appears (`langleak`) |
-| `zero_ai_slop` | AI slop words or "not X, but Y" phrasing appear (`anti_slop`) |
+| `zero_ai_slop` | AI slop words, "not X, but Y" phrasing, chat preambles, "As an AI", or stock openers and sign-offs appear (`anti_slop`) |
 | `exact_numbers_preserved` | The prompt has numbers and the reply drops or invents any (`fact_lock`) |
 
 The command prints a summary table, writes the full JSON report with `--out`, and exits `0` on PASS, `1` on FAIL, and `2` on errors.

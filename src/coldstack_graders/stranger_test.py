@@ -20,13 +20,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .anti_slop import evaluate_anti_slop
+from .anti_slop import FORMULAIC_OPENER_CLOSER_RE, PREAMBLE_RE, direct_tells_hits, evaluate_anti_slop
 from .fact_lock import evaluate_fact_lock, extract_fact_tokens
 from .langleak import evaluate_langleak
 
 HF_BASE = "https://huggingface.co"
 SAMPLING = {"temperature": 0.75, "top_p": 0.95, "cache_prompt": False}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+THINK_RE = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL)
+AI_DISCLAIMER_RE = re.compile(r"(?i)\bas an ai\b|\bas a (?:large )?language model\b")
 
 TASK_PROMPTS: dict[str, list[str]] = {
     "general": [
@@ -60,21 +62,57 @@ TASK_PROMPTS: dict[str, list[str]] = {
 def load_prompts(task: str, prompts_jsonl: Path | None) -> list[dict[str, str]]:
     if prompts_jsonl is None:
         return [{"id": f"{task}_{i + 1}", "prompt": p} for i, p in enumerate(TASK_PROMPTS[task])]
-    rows = [json.loads(ln) for ln in prompts_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    return [{"id": str(r.get("id", f"prompt_{i + 1}")), "prompt": str(r["prompt"])} for i, r in enumerate(rows)]
+    out = []
+    for n, line in enumerate(prompts_jsonl.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        prompt = row.get("prompt") if isinstance(row, dict) else None
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{prompts_jsonl} line {n}: need an object with a non-empty string \"prompt\"")
+        out.append({"id": str(row.get("id") or f"prompt_{len(out) + 1}"), "prompt": prompt})
+    return out
 
 
 def _words(text: str) -> int:
     return len((text or "").split())
 
 
+def split_think(content: str) -> tuple[str, str]:
+    """Return (visible, thinking) with inline <think> blocks, unclosed ones, and text before a stray </think> moved out."""
+    thinking: list[str] = []
+
+    def take(m: re.Match[str]) -> str:
+        thinking.append(m.group(1))
+        return ""
+
+    visible = THINK_RE.sub(take, content)
+    if "</think>" in visible:
+        head, _, visible = visible.rpartition("</think>")
+        thinking.append(head)
+    return visible, " ".join(thinking)
+
+
+def slop_hits(text: str) -> int:
+    slop = evaluate_anti_slop(draft=text, mode="direct")
+    preamble = PREAMBLE_RE.search(text)
+    return (
+        slop["slop_hits"]
+        + slop["antithesis_hits"]
+        + sum(direct_tells_hits(text).values())
+        + len(FORMULAIC_OPENER_CLOSER_RE.findall(text))
+        + len(AI_DISCLAIMER_RE.findall(text))
+        + int(bool(preamble) and "```" not in preamble.group(0))
+    )
+
+
 def score_response(prompt: str, resp: dict[str, Any], *, min_words: int, max_thinking_words: int) -> dict[str, Any]:
     choice = (resp.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
+    raw = msg.get("content") or ""
+    content, inline_thinking = split_think(raw)
+    reasoning = f"{msg.get('reasoning_content') or ''} {inline_thinking}"
     usage = resp.get("usage") or {}
-    slop = evaluate_anti_slop(draft=content, mode="direct")
     metrics = {
         "visible_words": _words(content),
         "reasoning_words": _words(reasoning),
@@ -82,11 +120,11 @@ def score_response(prompt: str, resp: dict[str, Any], *, min_words: int, max_thi
         "completion_tokens": usage.get("completion_tokens"),
         "finish_reason": choice.get("finish_reason"),
         "em_dash_count": content.count("\u2014"),
-        "slop_hits": slop["slop_hits"] + slop["antithesis_hits"],
+        "slop_hits": slop_hits(content),
     }
     gates = {
         "non_empty_visible": metrics["visible_words"] >= min_words,
-        "zero_think_leak": "<think>" not in content and "</think>" not in content,
+        "zero_think_leak": "<think>" not in raw and "</think>" not in raw,
         "max_thinking_words": metrics["reasoning_words"] <= max_thinking_words,
         "clean_stop": metrics["finish_reason"] == "stop",
         "zero_em_dash": metrics["em_dash_count"] == 0,
@@ -137,8 +175,21 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def download_hf(repo: str, revision: str, dest: Path, *, filename: str | None = None, base: str = HF_BASE) -> Path:
+def resolve_revision(repo: str, *, base: str | None = None) -> str:
+    """Pin the repo's current commit SHA from the Hugging Face model API. Fails closed."""
+    base = base or HF_BASE
+    with _opener(base).open(f"{base}/api/models/{repo}", timeout=60) as r:
+        sha = json.loads(r.read().decode("utf-8")).get("sha")
+    if not isinstance(sha, str) or not SHA_RE.match(sha):
+        raise ValueError(f"could not pin {repo}: API returned no valid 40-character commit SHA")
+    return sha
+
+
+def download_hf(
+    repo: str, revision: str, dest: Path, *, filename: str | None = None, base: str | None = None
+) -> Path:
     """Download one .gguf at a pinned commit and verify it against the repo's SHA256SUMS. Fails closed."""
+    base = base or HF_BASE
     if not SHA_RE.match(revision):
         raise ValueError("--revision must be a full 40-character commit SHA")
     opener = _opener(base)
@@ -149,7 +200,10 @@ def download_hf(repo: str, revision: str, dest: Path, *, filename: str | None = 
     for line in sums_text.splitlines():
         parts = line.split()
         if len(parts) == 2:
-            sums[parts[1].lstrip("*")] = parts[0].lower()
+            name, digest_hex = parts[1].lstrip("*"), parts[0].lower()
+            if sums.get(name, digest_hex) != digest_hex:
+                raise ValueError(f"SHA256SUMS has conflicting entries for {name}")
+            sums[name] = digest_hex
     if filename is None:
         ggufs = [n for n in sums if n.endswith(".gguf")]
         if len(ggufs) != 1:
@@ -177,23 +231,40 @@ def download_hf(repo: str, revision: str, dest: Path, *, filename: str | None = 
     return out
 
 
-def _start_llama_server(binary: str, gguf: Path) -> tuple[subprocess.Popen, str]:
+def llama_server_cmd(binary: str, gguf: Path, base_model: Path | None, port: int) -> list[str]:
+    model = ["-m", str(base_model), "--lora", str(gguf)] if base_model else ["-m", str(gguf)]
+    return [binary, *model, "--host", "127.0.0.1", "--port", str(port), "--jinja"]
+
+
+def stop_server(proc: subprocess.Popen, grace: float = 5.0) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _start_llama_server(binary: str, gguf: Path, base_model: Path | None) -> tuple[subprocess.Popen, str]:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    proc = subprocess.Popen([binary, "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "--jinja"])
+    proc = subprocess.Popen(llama_server_cmd(binary, gguf, base_model, port))
     base = f"http://127.0.0.1:{port}"
-    for _ in range(600):
-        if proc.poll() is not None:
-            raise RuntimeError(f"llama-server exited with code {proc.returncode}")
-        try:
-            with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
-                if r.status == 200:
-                    return proc, f"{base}/v1/chat/completions"
-        except (urllib.error.URLError, ConnectionError):
-            time.sleep(1)
-    proc.terminate()
-    raise RuntimeError("llama-server did not become healthy in 600 s")
+    try:
+        for _ in range(600):
+            if proc.poll() is not None:
+                raise RuntimeError(f"llama-server exited with code {proc.returncode}")
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+                    if r.status == 200:
+                        return proc, f"{base}/v1/chat/completions"
+            except (urllib.error.URLError, ConnectionError):
+                time.sleep(1)
+        raise RuntimeError("llama-server did not become healthy in 600 s")
+    except BaseException:
+        stop_server(proc)
+        raise
 
 
 def run(args: argparse.Namespace, endpoint: str) -> dict[str, Any]:
@@ -236,9 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--endpoint", help="OpenAI-compatible chat completions URL, e.g. http://127.0.0.1:8080/v1/chat/completions")
     ap.add_argument("--hf-repo", help="Hugging Face repo to download, e.g. Coldstack/email-newsletter-v1-9b")
-    ap.add_argument("--revision", help="Pinned 40-character commit SHA for --hf-repo (required with --hf-repo)")
+    ap.add_argument("--revision", help="40-character commit SHA for --hf-repo (default: pin the repo's current commit)")
     ap.add_argument("--gguf", help="GGUF file name in the repo (default: the only .gguf in SHA256SUMS)")
     ap.add_argument("--download-dir", type=Path, default=Path("models"), help="Where to save the GGUF (default: models)")
+    ap.add_argument("--base-model", type=Path, help="Base model GGUF; the downloaded GGUF is then loaded as a LoRA adapter")
+    ap.add_argument("--lora", action="store_true", help="Treat the downloaded GGUF as a LoRA adapter (needs --base-model)")
     ap.add_argument("--llama-server", default="llama-server", help="llama-server binary used with --hf-repo when --endpoint is not set")
     ap.add_argument("--task", choices=sorted(TASK_PROMPTS), default="general", help="Built-in prompt set (default: general)")
     ap.add_argument("--prompts-jsonl", type=Path, help="JSONL of {\"id\", \"prompt\"} rows instead of a built-in set")
@@ -256,28 +329,29 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not args.endpoint and not args.hf_repo:
         ap.error("pass --endpoint or --hf-repo")
-    if args.hf_repo and not args.revision:
-        ap.error("--hf-repo needs --revision <40-character commit SHA>")
 
     proc = None
     try:
         endpoint = args.endpoint
         if args.hf_repo:
-            gguf = download_hf(args.hf_repo, args.revision, args.download_dir, filename=args.gguf)
-            print(f"verified {gguf} against SHA256SUMS", file=sys.stderr)
+            revision = args.revision or resolve_revision(args.hf_repo)
+            gguf = download_hf(args.hf_repo, revision, args.download_dir, filename=args.gguf)
+            print(f"verified {gguf} at {revision} against SHA256SUMS", file=sys.stderr)
+            is_adapter = args.lora or gguf.name.endswith(".adapter.gguf")
+            if not endpoint and is_adapter and args.base_model is None:
+                raise ValueError(f"{gguf.name} is a LoRA adapter; pass --base-model <base model GGUF> to run it")
             if not endpoint:
                 binary = shutil.which(args.llama_server)
                 if binary is None:
                     raise RuntimeError(f"{args.llama_server} not found; install llama.cpp or pass --endpoint")
-                proc, endpoint = _start_llama_server(binary, gguf)
+                proc, endpoint = _start_llama_server(binary, gguf, args.base_model)
         report = run(args, endpoint)
     except (OSError, ValueError, RuntimeError, KeyError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:
         if proc is not None:
-            proc.terminate()
-            proc.wait(timeout=30)
+            stop_server(proc)
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
