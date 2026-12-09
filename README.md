@@ -58,6 +58,43 @@ coldstack-grade --grader web_design_taste --drafts starter_suites/web_design_tas
 
 Copy-checked graders (`agency_marketing`, `agency_email`, `agency_social`, `anti_slop`) fail closed when `--train-corpus` is omitted, missing, empty, or malformed. Pass `--allow-no-train-corpus` explicitly if you want to skip 8-gram training copy checks during local iteration.
 
+## Stranger Test: Does It Just Work Out of the Box? (`coldstack-stranger-test`)
+
+Test any model the way a stranger would: an empty system prompt, a casual one-line user message, and one pass at `temperature=0.75`, `top_p=0.95`, `cache_prompt=false`. No retries, no hidden rules.
+
+Against a running `llama-server` (or any OpenAI-compatible endpoint):
+
+```bash
+coldstack-stranger-test --endpoint http://127.0.0.1:8080/v1/chat/completions --task email --out report.json
+```
+
+Or download a Hugging Face GGUF, verify it against the repo's `SHA256SUMS`, start `llama-server`, and test it in one command:
+
+```bash
+coldstack-stranger-test --hf-repo Coldstack/email-newsletter-v1-9b --download-dir models --task email
+```
+
+Without `--revision`, the command pins the repo's current commit SHA and prints it. Pass `--revision <40-character commit SHA>` to reproduce an exact run. If the repo ships a LoRA adapter (`*.adapter.gguf`, or pass `--lora`), add `--base-model <base model GGUF>` and the adapter loads with `llama-server --lora`.
+
+The download fails closed on a missing or mismatched SHA-256 and only follows redirects to `huggingface.co` and `hf.co` hosts over HTTPS.
+
+Built-in prompt sets: `general`, `email`, `social`, `rewrite`, `compactor`, `ui`. Bring your own with `--prompts-jsonl` (one `{"id": ..., "prompt": ...}` per line).
+
+Every response must pass all gates:
+
+| Gate | Fails when |
+| --- | --- |
+| `non_empty_visible` | Visible reply is shorter than `--min-words` (catches blank thinking loops) |
+| `zero_think_leak` | A raw `<think>` or `</think>` tag shows up in the reply |
+| `max_thinking_words` | Reasoning runs past `--max-thinking-words` (default 300) |
+| `clean_stop` | `finish_reason` is not `stop` (catches cut-off replies) |
+| `zero_em_dash` | The reply contains an em dash (U+2014) |
+| `zero_langleak` | Stray non-Latin script appears (`langleak`) |
+| `zero_ai_slop` | AI slop words, "not X, but Y" phrasing, chat preambles, "As an AI", or stock openers and sign-offs appear (`anti_slop`) |
+| `exact_numbers_preserved` | The prompt has numbers and the reply drops or invents any (`fact_lock`) |
+
+The command prints a summary table, writes the full JSON report with `--out`, and exits `0` on PASS, `1` on FAIL, and `2` on errors.
+
 ## Quickstart: Python API
 
 ```python
