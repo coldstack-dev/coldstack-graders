@@ -42,6 +42,7 @@ dev = ["pytest>=8.0.0", "ruff>=0.6.0"]
 
 [project.scripts]
 coldstack-grade = "coldstack_graders.cli:main"
+coldstack-stranger-test = "coldstack_graders.stranger_test:main"
 
 [project.urls]
 Homepage = "https://coldstack.dev"
